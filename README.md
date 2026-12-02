@@ -188,3 +188,23 @@ This project as a whole is licensed under the GNU General Public License GPL
 version 2. Please read the `COPYING` file for more information.
 The APA, PFS, and iomanX libraries are licensed under The Academic Free
 License version 2. Please read the `COPYING.AFLv2` file for more information.
+
+
+## Native file-manager interfaces
+
+This fork provides the following interfaces directly in its source. Client builds must compile the repository without rewriting or patching `src/shell.c`.
+
+- `put local-path remote-name` honors the explicit destination name on POSIX and Windows.
+- `mkpart` refuses to format a newly created partition if the requested allocation could not be completed. It attempts to remove only that new incomplete partition and reports cleanup failure explicitly.
+- With `APA_NATIVE_SESSION` set to a nonempty caller token, the shell emits `__APA_NATIVE_SESSION_V1__<token>:READY` and one framed numeric result after every command. The `apa_sync` command synchronizes the mounted PFS filesystem before acknowledging success. Without this environment variable, interactive behavior is unchanged.
+- With `APA_EXPORT_STREAM_V1=1`, the process runs a dedicated read-only export instead of the interactive shell. Standard input contains three UTF-8, LF-terminated lines: device/image path, partition name, and absolute PFS file path. Standard output contains the 8-byte ASCII magic `APASTR01`, an unsigned 64-bit little-endian file size, then exactly that many file bytes. Driver diagnostics go to standard error. The caller must check the header, exact length and successful process exit before publishing the destination file. No host staging file is created by this interface.
+
+The binary interface takes precedence over session mode. Empty files are supported; directories and malformed/traversing paths are rejected. Exporting does not change legacy `get` behavior. Callers can cancel this dedicated read-only process; they must not terminate an unrelated write session.
+
+Run the standalone disposable-image checks on the target platform after building:
+
+```sh
+python3 test/direct_io_test.py /absolute/path/to/pfsshell
+```
+
+The checks create and delete only their own temporary image and fixture files; they never accept a user disk path.

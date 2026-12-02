@@ -196,6 +196,12 @@ static int shell_loop(FILE *in, FILE *out, FILE *err,
     char *line = NULL;
     size_t len = 0;
 
+    /* APA_NATIVE_SESSION_V1 */
+    const char *session = getenv("APA_NATIVE_SESSION");
+    if (session && *session) {
+        fprintf(out, "\n__APA_NATIVE_SESSION_V1__%s:READY\n", session);
+        fflush(out);
+    }
     while (true) {
         fputs(prompt, err);
         int result = getline(&line, &len, stdin);
@@ -217,6 +223,13 @@ static int shell_loop(FILE *in, FILE *out, FILE *err,
             }
         } else
             fputs("(!) Unable to parse command line.\n", err);
+
+        if (session && *session) {
+            fflush(err);
+            fflush(out);
+            fprintf(out, "\n__APA_NATIVE_SESSION_V1__%s:%d\n", session, result);
+            fflush(out);
+        }
 
         /* update prompt */
         context_t *ctx = (context_t *)data;
@@ -534,6 +547,20 @@ static int do_mkpart(context_t *ctx, int arg, char *argv[])
         }
     }
 
+    /* APA_CREATE_REQUIRE_COMPLETE_V1 */
+    if (result >= 0 && size_in_mb != 0) {
+        int remove_result;
+        (void)iomanX_close(partfd);
+        remove_result = iomanX_remove(openString);
+        fprintf(stderr, "(!) %s: requested allocation is incomplete (%u MiB remaining); refusing to format.\n", argv[1], size_in_mb);
+        if (remove_result < 0) {
+            fprintf(stderr, "(!) %s: failed to remove the newly created incomplete partition; stop writes and inspect the APA table.\n", argv[1]);
+            return remove_result;
+        }
+        fprintf(stderr, "(!) %s: newly created incomplete partition removed.\n", argv[1]);
+        return -ENOSPC;
+    }
+
     if (result >= 0) {
         (void)iomanX_close(partfd), result = 0;
         if (result >= 0)
@@ -598,6 +625,11 @@ static int do_umount(context_t *ctx, int argc, char *argv[])
         fprintf(stderr, "(!) umount: %s.\n", strerror(-result));
         return (result);
     }
+}
+
+static int do_apa_sync(context_t *ctx, int argc, char *argv[])
+{
+    return iomanX_sync("pfs0:", 0);
 }
 
 static int do_pwd(context_t *ctx, int argc, char *argv[])
@@ -746,7 +778,7 @@ static int do_put(context_t *ctx, int argc, char *argv[])
     int result = 0;
     char tmp[512];
     const char *local_spec = argv[1];
-    const char *remote_name = argv[1];
+    const char *remote_name = (argc >= 3) ? argv[2] : argv[1];
 #ifdef _WIN32
     if (argc >= 3)
         remote_name = argv[2]; /* 显式 PFS 名（UTF-8 字节） */
@@ -948,6 +980,7 @@ static int exec(void *data, int argc, char *argv[])
         {"mkdir", 1, need_device + need_mount, &do_mkdir},
         {"rmdir", 1, need_device + need_mount, &do_rmdir},
         {"pwd", 0, need_device + need_mount, &do_pwd},
+        {"apa_sync", 0, need_device + need_mount, &do_apa_sync},
         {"cd", 1, need_device + need_mount, &do_cd},
         {"get", 1, need_device + need_mount, &do_get},
         {"get", 2, need_device + need_mount, &do_get},
@@ -978,8 +1011,103 @@ static int exec(void *data, int argc, char *argv[])
     return (0);
 }
 
+
+/* APA_EXPORT_STREAM_V1 */
+static int apa_stream_line(FILE *in, char *value, size_t capacity)
+{
+    char *end;
+    if (!fgets(value, (int)capacity, in) || !(end = strchr(value, '\n')))
+        return -EINVAL;
+    *end = '\0';
+    if (!*value || strchr(value, '\r')) return -EINVAL;
+    return 0;
+}
+
+static int apa_export_stream(FILE *in, FILE *out, FILE *err)
+{
+    extern void atad_close(void);
+    char device[4096], partition[64], remote[1024], path[1030], mount[80];
+    context_t ctx;
+    iox_stat_t st;
+    FILE *wire = NULL;
+    unsigned char *buffer = NULL, length[8];
+    uint64_t remaining, size;
+    int fd = -1, result = -EIO, wire_fd, i;
+    memset(&ctx, 0, sizeof(ctx));
+    strcpy(ctx.path, "/");
+    /* Preserve the actual pipe; ALL driver/banner printf output goes to stderr. */
+#ifdef _WIN32
+    wire_fd = _dup(_fileno(out));
+    if (wire_fd < 0 || _dup2(_fileno(err), _fileno(stdout)) != 0) return 1;
+    _setmode(wire_fd, _O_BINARY);
+    _setmode(_fileno(in), _O_BINARY);
+    wire = _fdopen(wire_fd, "wb");
+#else
+    wire_fd = dup(fileno(out));
+    if (wire_fd < 0 || dup2(fileno(err), fileno(stdout)) < 0) return 1;
+    wire = fdopen(wire_fd, "wb");
+#endif
+    if (!wire) { close(wire_fd); return 1; }
+    setvbuf(wire, NULL, _IOFBF, 512 * 1024);
+    if (apa_stream_line(in,device,sizeof(device)) < 0 ||
+        apa_stream_line(in,partition,sizeof(partition)) < 0 ||
+        apa_stream_line(in,remote,sizeof(remote)) < 0) { result = -EINVAL; goto done; }
+    if (strlen(partition) > 32 || strpbrk(partition,"/\\:") || remote[0] != '/' ||
+        strstr(remote,"/../") || strcmp(remote,"/..") == 0 ||
+        (strlen(remote) >= 3 && strcmp(remote+strlen(remote)-3,"/..") == 0)) {
+        result = -EINVAL; goto done;
+    }
+    {
+        char *args[] = {"device",device,NULL};
+        result = do_device(&ctx,2,args);
+        if (result < 0) goto done;
+    }
+    snprintf(mount,sizeof(mount),"hdd0:%s",partition);
+    result = iomanX_mount("pfs0:",mount,FIO_MT_RDONLY,NULL,0);
+    if (result < 0) goto done;
+    ctx.mount = 1;
+    snprintf(path,sizeof(path),"pfs0:%s",remote);
+    result = iomanX_getstat(path,&st);
+    if (result < 0) goto done;
+    if ((st.mode & FIO_S_IFMT) != FIO_S_IFREG) { result = -EINVAL; goto done; }
+    size = ((uint64_t)st.hisize << 32) | (uint64_t)st.size;
+    if (size > INT64_MAX) { result = -EINVAL; goto done; }
+    fd = iomanX_open(path,FIO_O_RDONLY);
+    if (fd < 0) { result = fd; goto done; }
+    buffer = malloc(512 * 1024);
+    if (!buffer) { result = -ENOMEM; goto done; }
+    for (i=0;i<8;i++) length[i] = (unsigned char)(size >> (8*i));
+    result = -EIO;
+    if (fwrite("APASTR01",1,8,wire) != 8 || fwrite(length,1,8,wire) != 8) goto done;
+    result = 0; remaining = size;
+    while (remaining) {
+        int want = remaining > 512*1024 ? 512*1024 : (int)remaining;
+        int got = iomanX_read(fd,buffer,want);
+        size_t sent = 0;
+        if (got <= 0) { result = got < 0 ? got : -EIO; break; }
+        while (sent < (size_t)got) {
+            size_t n = fwrite(buffer+sent,1,(size_t)got-sent,wire);
+            if (!n) { result = -EIO; break; }
+            sent += n;
+        }
+        if (result < 0) break;
+        remaining -= (uint64_t)got;
+    }
+done:
+    free(buffer);
+    if (fd >= 0 && iomanX_close(fd) < 0 && result >= 0) result = -EIO;
+    if (ctx.mount && iomanX_umount("pfs0:") < 0 && result >= 0) result = -EIO;
+    if (ctx.setup) atad_close();
+    if (fflush(wire) != 0 && result >= 0) result = -EIO;
+    if (fclose(wire) != 0 && result >= 0) result = -EIO;
+    if (result < 0) fprintf(err,"APA_EXPORT_STREAM_V1 failed: %d\n",result);
+    return result < 0 ? 1 : 0;
+}
+
 int shell(FILE *in, FILE *out, FILE *err)
 {
+    if (getenv("APA_EXPORT_STREAM_V1") && strcmp(getenv("APA_EXPORT_STREAM_V1"),"1") == 0)
+        return apa_export_stream(in,out,err);
     extern void atad_close(void); /* fake_sdk/atad.c */
     context_t ctx;
     memset(&ctx, 0, sizeof(ctx));
